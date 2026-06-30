@@ -100,6 +100,16 @@ class VideoCompose(BaseTool):
                     "Used to resolve asset IDs in cuts[].source to file paths."
                 ),
             },
+            "brief": {
+                "type": "object",
+                "description": (
+                    "Full brief artifact. Optional. For renderer_family="
+                    "'documentary-montage', the cuts->scenes adapter reads "
+                    "brief.metadata.end_tag_plan (text + duration) to append the "
+                    "end-tag title card. Without it, the body montage still "
+                    "renders but the tail card is omitted."
+                ),
+            },
             "proposal_packet": {
                 "type": "object",
                 "description": (
@@ -342,6 +352,31 @@ class VideoCompose(BaseTool):
     def _is_image(path: Path) -> bool:
         """Check if a file is a still image (routes to Remotion, not FFmpeg)."""
         return path.suffix.lower() in VideoCompose._IMAGE_EXTENSIONS
+
+    @staticmethod
+    def _format_subprocess_error(exc: Exception, max_len: int = 4000) -> str:
+        """Render a subprocess failure with its captured stderr/stdout.
+
+        `run_command` uses check=True, so a non-zero exit raises
+        CalledProcessError whose str() is only the generic
+        "Command ... returned non-zero exit status N" — the actual Remotion
+        diagnostic lives in .stderr/.stdout and was being swallowed. Surface it
+        (tail-truncated to max_len; the real error is usually at the end) so
+        failures are debuggable from the ToolResult.error alone.
+        """
+        parts = [str(exc)]
+        for attr in ("stderr", "stdout"):
+            stream = getattr(exc, attr, None)
+            if not stream:
+                continue
+            text = stream.decode("utf-8", "replace") if isinstance(stream, bytes) else str(stream)
+            text = text.strip()
+            if not text:
+                continue
+            if len(text) > max_len:
+                text = "…(truncated)…\n" + text[-max_len:]
+            parts.append(f"--- {attr} ---\n{text}")
+        return "\n".join(parts)
 
     @staticmethod
     def _has_audio_stream(path: Path) -> bool:
@@ -673,6 +708,199 @@ class VideoCompose(BaseTool):
             )
         return comp
 
+    # Maps documentary tone register -> CinematicRenderer CinematicTone.
+    # "reverent" reads as cool/patient -> "cold". Unknown registers default cold.
+    _DOC_TONE_MAP = {
+        "reverent": "cold",
+        "elegiac": "cold",
+        "dreamlike": "cold",
+        "urgent": "steel",
+        "wry": "neutral",
+        "harsh": "void",
+    }
+
+    @staticmethod
+    def _derive_stage_slug(output_path: Path) -> str:
+        """Derive a stable public-staging slug from the output path.
+
+        For the convention projects/<slug>/renders/<file>.mp4 the slug is the
+        segment under `projects/`. Falls back to the output file stem so the
+        staged dir is deterministic across re-renders of the same job.
+        """
+        parts = output_path.resolve().parts
+        if "projects" in parts:
+            i = parts.index("projects")
+            if i + 1 < len(parts):
+                return parts[i + 1]
+        return output_path.stem
+
+    def _stage_into_composer_public(self, src_path: Path, slug: str) -> str:
+        """Copy an asset into remotion-composer/public/<slug>/ and return its
+        staticFile-relative path ("<slug>/<name>").
+
+        CinematicRenderer renders video via <OffthreadVideo>, whose server-side
+        compositor can ONLY fetch http(s)/staticFile URLs — it rejects file://
+        outright ("Can only download URLs starting with http:// or https://").
+        So scenes[].src / music.src must resolve through staticFile(), which
+        reads from the composer's public/ dir. We stage a copy there (mtime-skip
+        so repeat renders are cheap) and reference it by public-relative path,
+        mirroring the proven projects/orbit-and-back/render_final.py approach.
+        """
+        import shutil
+
+        composer_dir = Path(__file__).resolve().parent.parent.parent / "remotion-composer"
+        dst_dir = composer_dir / "public" / slug
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        src_path = src_path.resolve()
+        dst = dst_dir / src_path.name
+        try:
+            if not (dst.exists() and dst.stat().st_mtime >= src_path.stat().st_mtime):
+                shutil.copy2(src_path, dst)
+        except OSError:
+            shutil.copy2(src_path, dst)
+        return f"{slug}/{src_path.name}"
+
+    def _build_cinematic_composition_data(
+        self,
+        edit_decisions: dict[str, Any],
+        asset_manifest: dict[str, Any],
+        resolved_cuts: list[dict],
+        brief: dict[str, Any] | None,
+        stage_slug: str,
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        """Adapt canonical artifacts -> CinematicRenderer composition_data.
+
+        The documented render path routes renderer_family="documentary-montage"
+        to the Remotion CinematicRenderer composition, but that composition reads
+        a `scenes[]` prop (each: src/startSeconds/durationSeconds/tone, plus
+        `title` scenes for end-tag cards) and a top-level `music` prop — NOT the
+        canonical `edit_decisions.cuts[]` shape. Without this adapter, `scenes` is
+        empty and the render is fully black.
+
+        This converts:
+          - edit_decisions.cuts[] (+ resolved asset paths) -> video scenes laid
+            back-to-back on a running timeline (each cut is pre-trimmed to its
+            hold, so durationSeconds = out_seconds - in_seconds),
+          - audio.music (+ asset_manifest music path)        -> the `music` prop,
+          - brief end_tag_plan (text/duration), with a fallback to
+            edit_decisions.metadata.end_tag                  -> an appended
+            `title` scene (concat-style end card).
+
+        Clip/music assets are staged into remotion-composer/public/<stage_slug>/
+        and referenced by staticFile-relative path (OffthreadVideo's compositor
+        cannot fetch file://). Returns (composition_data, notes). composition_data
+        is None only if no usable video scenes could be built (caller then
+        surfaces a blocker). Modeled on the hand-built template in
+        projects/orbit-and-back/render_final.py.
+        """
+        notes: list[str] = []
+        asset_by_id = {a["id"]: a for a in asset_manifest.get("assets", [])}
+
+        register = (edit_decisions.get("metadata") or {}).get("tone", "")
+        scene_tone = self._DOC_TONE_MAP.get(str(register).lower(), "cold")
+
+        scenes: list[dict[str, Any]] = []
+        t = 0.0
+        n = len(resolved_cuts)
+        for i, cut in enumerate(resolved_cuts):
+            # resolved_cuts already had source asset_id rewritten to a file path
+            # by _render. Guard against an unresolved id just in case.
+            src = cut.get("source", "")
+            if src in asset_by_id:
+                src = asset_by_id[src]["path"]
+            if not src or not Path(src).resolve().exists():
+                notes.append(f"skipped cut {cut.get('id', i)}: source not found ({src!r})")
+                continue
+            dur = round(float(cut["out_seconds"]) - float(cut["in_seconds"]), 3)
+            if dur <= 0:
+                notes.append(f"skipped cut {cut.get('id', i)}: non-positive duration {dur}")
+                continue
+            first, last = (i == 0), (i == n - 1)
+            scenes.append({
+                "id": cut.get("id", f"cut_{i:02d}"),
+                "kind": "video",
+                "src": self._stage_into_composer_public(Path(src), stage_slug),
+                "startSeconds": round(t, 3),
+                "durationSeconds": dur,
+                "tone": scene_tone,
+                # Longer cross-fades on the two hero bookends; gentle elsewhere.
+                "fadeInFrames": 18 if first else 8,
+                "fadeOutFrames": 30 if last else 8,
+            })
+            t += dur
+
+        if not scenes:
+            return None, notes
+
+        body_duration = round(t, 3)
+
+        # End-tag -> appended title scene. Prefer brief.end_tag_plan (carries the
+        # text); fall back to edit_decisions.metadata.end_tag (duration/mode only).
+        end_tag_plan = None
+        if brief:
+            end_tag_plan = (brief.get("metadata") or {}).get("end_tag_plan")
+        ed_end_tag = (edit_decisions.get("metadata") or {}).get("end_tag")
+
+        tag_text = (end_tag_plan or {}).get("text") if end_tag_plan else None
+        tag_dur = None
+        if end_tag_plan and end_tag_plan.get("duration_seconds") is not None:
+            tag_dur = float(end_tag_plan["duration_seconds"])
+        elif ed_end_tag and ed_end_tag.get("duration_seconds") is not None:
+            tag_dur = float(ed_end_tag["duration_seconds"])
+
+        if tag_text and tag_dur and tag_dur > 0:
+            scenes.append({
+                "id": "end_tag",
+                "kind": "title",
+                "text": tag_text,
+                "startSeconds": body_duration,
+                "durationSeconds": round(tag_dur, 3),
+                "accent": "#86d8ff",
+                "intensity": 0.9,
+                "variant": "plate",
+            })
+            notes.append(f"end-tag card appended: {tag_text!r} ({tag_dur}s)")
+        else:
+            notes.append(
+                "end-tag card NOT appended: no end-tag text reachable "
+                "(pass `brief` with metadata.end_tag_plan.text to render it). "
+                "Body montage rendered without a tail card."
+            )
+
+        composition_data: dict[str, Any] = {
+            "version": edit_decisions.get("version", "1.0"),
+            "renderer_family": "documentary-montage",
+            "render_runtime": "remotion",
+            "scenes": scenes,
+            "titleFontSize": 76,
+            "titleWidth": 1320,
+            "signalLineCount": 14,
+            "metadata": {
+                "pipeline": "documentary-montage",
+                "playbook": "documentary-montage",
+            },
+        }
+
+        # Music bed -> `music` prop (CinematicRenderer mixes it natively).
+        music_cfg = (edit_decisions.get("audio") or {}).get("music") or {}
+        music_id = music_cfg.get("asset_id")
+        music_asset = asset_by_id.get(music_id) if music_id else None
+        if music_asset and Path(music_asset["path"]).resolve().exists():
+            composition_data["music"] = {
+                "src": self._stage_into_composer_public(Path(music_asset["path"]), stage_slug),
+                "volume": music_cfg.get("volume", 0.6),
+                "fadeInSeconds": music_cfg.get("fade_in_seconds", 1.5),
+                "fadeOutSeconds": music_cfg.get("fade_out_seconds", 4.0),
+            }
+            notes.append(f"music bed mixed: {Path(music_asset['path']).name}")
+        elif music_cfg:
+            notes.append(
+                f"music entry present but asset {music_id!r} not resolvable — "
+                "rendering without music bed."
+            )
+
+        return composition_data, notes
+
     def _render_via_atelier(
         self,
         inputs: dict[str, Any],
@@ -791,7 +1019,10 @@ class VideoCompose(BaseTool):
             # remotion binary (mirrors _remotion_render).
             self.run_command(cmd, timeout=1800, cwd=composer_dir)
         except Exception as e:
-            return ToolResult(success=False, error=f"Atelier (bespoke) Remotion render failed: {e}")
+            return ToolResult(
+                success=False,
+                error=f"Atelier (bespoke) Remotion render failed: {self._format_subprocess_error(e)}",
+            )
 
         if not output_path.exists():
             return ToolResult(
@@ -1369,7 +1600,43 @@ class VideoCompose(BaseTool):
             }
             if profile:
                 remotion_inputs["profile"] = profile
-            render_result = self._remotion_render(remotion_inputs)
+
+            # documentary-montage routes to the CinematicRenderer composition,
+            # which reads a scenes[]/music shape — NOT cuts[]. Adapt the canonical
+            # artifacts into that shape here; without this the composition has no
+            # scenes and renders fully black. Other renderer families keep the
+            # cuts-based path below unchanged.
+            if edit_decisions.get("renderer_family") == "documentary-montage":
+                # Stage assets under public/<slug>/. Derive slug from the project
+                # dir (projects/<slug>/renders/out.mp4 -> <slug>), else fall back
+                # to the output stem so the staged dir is stable across renders.
+                stage_slug = self._derive_stage_slug(output_path)
+                composition_data, adapt_notes = self._build_cinematic_composition_data(
+                    edit_decisions=edit_decisions,
+                    asset_manifest=asset_manifest,
+                    resolved_cuts=resolved_cuts,
+                    brief=inputs.get("brief"),
+                    stage_slug=stage_slug,
+                )
+                if composition_data is None:
+                    return ToolResult(
+                        success=False,
+                        error=(
+                            "documentary-montage adapter produced no video scenes "
+                            "from edit_decisions.cuts[] — cannot render. Notes:\n"
+                            + "\n".join(f"  • {nb}" for nb in adapt_notes)
+                        ),
+                    )
+                # _remotion_render reads `composition_data` directly and routes by
+                # renderer_family; it does NOT re-run the cuts->file:// pass on
+                # scenes (the adapter already emitted absolute file:// srcs).
+                remotion_inputs.pop("edit_decisions", None)
+                remotion_inputs["composition_data"] = composition_data
+                render_result = self._remotion_render(remotion_inputs)
+                if render_result.success and render_result.data is not None:
+                    render_result.data["documentary_montage_adapter_notes"] = adapt_notes
+            else:
+                render_result = self._remotion_render(remotion_inputs)
 
             # Governance: NEVER silently fall back to FFmpeg when Remotion fails.
             # The agent must decide the fallback path, not the tool.
@@ -1722,7 +1989,10 @@ class VideoCompose(BaseTool):
             # determine executable to run".
             self.run_command(cmd, timeout=600, cwd=composer_dir)
         except Exception as e:
-            return ToolResult(success=False, error=f"Remotion render failed: {e}")
+            return ToolResult(
+                success=False,
+                error=f"Remotion render failed: {self._format_subprocess_error(e)}",
+            )
         finally:
             if props_path.exists():
                 props_path.unlink()

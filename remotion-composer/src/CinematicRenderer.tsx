@@ -17,9 +17,17 @@ function resolveAsset(src: string): string {
   if (src.startsWith("http://") || src.startsWith("https://") || src.startsWith("data:")) {
     return src;
   }
-  const clean = src.replace(/^file:\/\/\/?/, "");
+  // Strip only the `file://` scheme (two slashes). The previous regex matched
+  // an optional third slash (`^file:\/\/\/?`), which ate the LEADING slash of a
+  // POSIX absolute URI: `file:///Users/x` -> `Users/x`, failing the
+  // `startsWith("/")` guard below and 404-ing through staticFile(). Keeping the
+  // leading slash lets the absolute-path branch fire. We then normalize away any
+  // residual leading slashes when reconstructing so the result is always a
+  // standard 3-slash file URI (avoids the `file:////Users/x` 4-slash form, which
+  // Chromium mis-parses as a host-relative URL).
+  const clean = src.replace(/^file:\/\//, "");
   if (clean.startsWith("/") || /^[A-Za-z]:[/\\]/.test(clean)) {
-    return `file:///${clean.replace(/\\/g, "/")}`;
+    return `file:///${clean.replace(/\\/g, "/").replace(/^\/+/, "")}`;
   }
   return staticFile(clean);
 }
