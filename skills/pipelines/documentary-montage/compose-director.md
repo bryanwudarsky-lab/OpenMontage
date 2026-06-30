@@ -84,13 +84,17 @@ black top and bottom on a 1920x1080 canvas.
 Commit this in `render_report.metadata.canvas` and
 `render_report.metadata.letterbox`.
 
-### 2. Build The Concat Plan For `video_compose`
+### 2. Render In One Pass Via `video_compose`
 
-The edit artifact gives you a list of cuts with in/out, transitions,
-and source asset_ids. Walk the asset_manifest to resolve each
-asset_id to a real file path. Then build the render plan.
+For `renderer_family="documentary-montage"`, `operation="render"` does the
+WHOLE montage in a single Remotion pass: it adapts `edit_decisions.cuts[]` +
+`asset_manifest` into the `CinematicRenderer` composition — footage scenes,
+the music bed, AND the end-tag card — and renders. You do NOT build an FFmpeg
+concat plan, mix the audio in a separate step, or render the end-tag in a
+second pass (see §4b — those manual steps are the legacy two-engine path).
 
-For a pipeline this simple, the cleanest path is:
+Pass `brief` as well: the adapter reads `brief.metadata.end_tag_plan` for the
+end-tag text and timing.
 
 ```python
 video_compose.execute({
@@ -98,12 +102,21 @@ video_compose.execute({
     "output_path": "projects/<name>/renders/final.mp4",
     "edit_decisions": edit_decisions_with_renderer_family,
     "asset_manifest": asset_manifest,
+    "brief": brief,
 })
 ```
+
+Under the hood the adapter stages each resolved clip + the music track into
+`remotion-composer/public/<slug>/` and references them via `staticFile`,
+because Remotion's `OffthreadVideo` cannot load `file://` paths at all. You do
+not need to do this staging yourself — the tool handles it.
 
 The exact field names come from the live `video_compose` schema at
 render time — consult the tool's `agent_skills` if available before
 writing the call. Do not invent parameters.
+
+`edit_decisions_with_renderer_family` means the normal edit artifact
+with `renderer_family = "documentary-montage"` preserved intact.
 
 `edit_decisions_with_renderer_family` means the normal edit artifact
 with `renderer_family = "documentary-montage"` preserved intact.
@@ -150,12 +163,16 @@ and L-cut sfx layers. Your job is to execute them faithfully:
 
 Do NOT add ambient noise "to fill the gap".
 
-### 4b. Render The End-Tag Via Remotion
+### 4b. End-Tag Rendering (handled by §2; manual fallback below)
 
-The end-tag is rendered **separately** from the FFmpeg body via
-Remotion. This keeps the two render engines (FFmpeg for footage,
-Remotion for typography) cleanly separated. The compositing method
-depends on `brief.metadata.end_tag_plan.mode`.
+> **The one-call `operation="render"` in §2 already renders the end-tag** into
+> the same Remotion pass (as a `title` scene in the `CinematicRenderer`
+> composition), reading `brief.metadata.end_tag_plan`. You normally do nothing
+> here. The steps below are the legacy two-engine path (FFmpeg body + a
+> separate Remotion end-tag pass), kept only as a manual fallback for rendering
+> the body outside the documentary-montage adapter.
+
+The compositing method depends on `brief.metadata.end_tag_plan.mode`.
 
 Read `brief.metadata.end_tag_plan`:
 
